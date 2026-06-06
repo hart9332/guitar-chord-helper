@@ -1,0 +1,729 @@
+# -*- coding: utf-8 -*-
+"""
+Guitar Chord Helper
+====================
+ギタリスト向け コード打ち込み・作曲アシスタント
+
+- キー/スケールを選ぶと、音楽理論に基づいたコード群（ダイアトニック / セカンダリードミナント /
+  借用コード / 裏コード）をボタンで表示
+- 装飾（Base / 7th / sus4 / add9）でコードの響きをカスタマイズ
+- ボタンのポチポチ入力 or テキスト入力でコード進行を構築
+- ギターらしいボイシング（ダブルルート・ストラム・ベロシティのゆらぎ）でMIDI化
+- chord_progression.mid としてダウンロード
+"""
+
+import io
+import re
+import wave
+import random
+
+import numpy as np
+import streamlit as st
+import mido
+from mido import Message, MidiFile, MidiTrack, MetaMessage, bpm2tempo
+
+# ---------------------------------------------------------------------------
+# 音名 / 音楽理論データ
+# ---------------------------------------------------------------------------
+SHARP_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+FLAT_NAMES  = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
+
+# キー選択用（表示名, ルートのピッチクラス）
+KEY_OPTIONS = [
+    ('C',        0),
+    ('C# / Db',  1),
+    ('D',        2),
+    ('D# / Eb',  3),
+    ('E',        4),
+    ('F',        5),
+    ('F# / Gb',  6),
+    ('G',        7),
+    ('G# / Ab',  8),
+    ('A',        9),
+    ('A# / Bb', 10),
+    ('B',       11),
+]
+
+# フラット表記が好ましいルート（調号の慣習）
+FLAT_PREFERRED = {1, 3, 5, 8, 10}
+
+MAJOR_SCALE = [0, 2, 4, 5, 7, 9, 11]
+NAT_MINOR_SCALE = [0, 2, 3, 5, 7, 8, 10]
+
+# 度数ラベルと各ダイアトニックコードの基本クオリティ（トライアド / 7th）
+MAJOR_DEGREES = ['I', 'ii', 'iii', 'IV', 'V', 'vi', 'vii°']
+MAJOR_TRIAD_QUAL = ['', 'm', 'm', '', '', 'm', 'dim']
+MAJOR_7TH_QUAL   = ['maj7', 'm7', 'm7', 'maj7', '7', 'm7', 'm7b5']
+
+MINOR_DEGREES = ['i', 'ii°', '♭III', 'iv', 'v', '♭VI', '♭VII']
+MINOR_TRIAD_QUAL = ['m', 'dim', '', 'm', 'm', '', '']
+MINOR_7TH_QUAL   = ['m7', 'm7b5', 'maj7', 'm7', 'm7', 'maj7', '7']
+
+# ---------------------------------------------------------------------------
+# コードのクオリティ（サフィックス） -> ルートからの音程(半音)
+# ---------------------------------------------------------------------------
+SUFFIX_INTERVALS = {
+    '':        [0, 4, 7],
+    'maj':     [0, 4, 7],
+    'M':       [0, 4, 7],
+    'm':       [0, 3, 7],
+    'min':     [0, 3, 7],
+    '-':       [0, 3, 7],
+    'dim':     [0, 3, 6],
+    '°':       [0, 3, 6],
+    'aug':     [0, 4, 8],
+    '+':       [0, 4, 8],
+    '5':       [0, 7],
+    'sus2':    [0, 2, 7],
+    'sus4':    [0, 5, 7],
+    'sus':     [0, 5, 7],
+    '6':       [0, 4, 7, 9],
+    'm6':      [0, 3, 7, 9],
+    '69':      [0, 4, 7, 9, 14],
+    '7':       [0, 4, 7, 10],
+    'maj7':    [0, 4, 7, 11],
+    'M7':      [0, 4, 7, 11],
+    'm7':      [0, 3, 7, 10],
+    'min7':    [0, 3, 7, 10],
+    'mmaj7':   [0, 3, 7, 11],
+    'mM7':     [0, 3, 7, 11],
+    'dim7':    [0, 3, 6, 9],
+    '°7':      [0, 3, 6, 9],
+    'm7b5':    [0, 3, 6, 10],
+    'm7-5':    [0, 3, 6, 10],
+    'ø':       [0, 3, 6, 10],
+    'aug7':    [0, 4, 8, 10],
+    '7#5':     [0, 4, 8, 10],
+    '7sus4':   [0, 5, 7, 10],
+    '9':       [0, 4, 7, 10, 14],
+    'maj9':    [0, 4, 7, 11, 14],
+    'm9':      [0, 3, 7, 10, 14],
+    'add9':    [0, 4, 7, 14],
+    'madd9':   [0, 3, 7, 14],
+    'maj7add9':[0, 4, 7, 11, 14],
+    'm7add9':  [0, 3, 7, 10, 14],
+    '7add9':   [0, 4, 7, 10, 14],
+    'dimadd9': [0, 3, 6, 14],
+    'dim7add9':[0, 3, 6, 9, 14],
+    'm7b5add9':[0, 3, 6, 10, 14],
+    'augadd9': [0, 4, 8, 14],
+    'aug7add9':[0, 4, 8, 10, 14],
+    'sus4add9':[0, 5, 7, 14],
+    '7sus4add9':[0, 5, 7, 10, 14],
+}
+
+ROOT_PC = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+
+
+# ---------------------------------------------------------------------------
+# ヘルパー
+# ---------------------------------------------------------------------------
+def use_flats_for(root_pc: int, is_minor: bool) -> bool:
+    """そのキーでフラット表記を使うべきか判定。マイナーは平行調(長3度上)で判断。"""
+    target = (root_pc + 3) % 12 if is_minor else root_pc % 12
+    return target in FLAT_PREFERRED
+
+
+def spell(pc: int, use_flats: bool) -> str:
+    return (FLAT_NAMES if use_flats else SHARP_NAMES)[pc % 12]
+
+
+def decorate(suffix: str, deco: str) -> str:
+    """基本サフィックスに装飾を適用して最終サフィックスを返す。"""
+    if deco == 'Base':
+        return suffix
+    if deco == 'add9':
+        # 既に9thを含むものはそのまま
+        if 'add9' in suffix or suffix in ('9', 'maj9', 'm9', '69'):
+            return suffix
+        return suffix + 'add9'
+    if deco == '7th':
+        if suffix in ('', 'maj', 'M'):
+            return 'maj7'
+        if suffix in ('m', 'min', '-'):
+            return 'm7'
+        if suffix in ('dim', '°'):
+            return 'dim7'
+        if suffix in ('aug', '+'):
+            return 'aug7'
+        return suffix  # 既に7thあり
+    if deco == 'sus4':
+        has_seventh = '7' in suffix
+        return '7sus4' if has_seventh else 'sus4'
+    return suffix
+
+
+def parse_chord(symbol: str):
+    """'Dm7' のような表記を (root_pc, intervals, normalized_symbol, ok) に分解。"""
+    if symbol is None:
+        return None
+    sym = symbol.strip().replace('♭', 'b').replace('♯', '#')
+    if not sym:
+        return None
+    m = re.match(r'^([A-Ga-g])([#b]*)(.*)$', sym)
+    if not m:
+        return (0, [0, 4, 7], symbol, False)
+    letter, acc, suffix = m.group(1).upper(), m.group(2), m.group(3)
+    pc = ROOT_PC[letter]
+    for ch in acc:
+        pc += 1 if ch == '#' else -1
+    pc %= 12
+
+    intervals = SUFFIX_INTERVALS.get(suffix)
+    ok = intervals is not None
+    if not ok:
+        # ざっくり正規化を試みる
+        alt = suffix.replace('M', 'maj').replace('min', 'm').replace('-5', 'b5')
+        intervals = SUFFIX_INTERVALS.get(alt)
+        ok = intervals is not None
+    if not ok:
+        intervals = [0, 4, 7]  # 不明なら長三和音にフォールバック
+    return (pc, intervals, sym, ok)
+
+
+# ===========================================================================
+# ギターの指板（弦・フレット）に基づくリアルなボイシング
+# ===========================================================================
+# 開放弦のMIDIノート（レギュラーチューニング、Cubase等のDAW基準）
+#   6弦 E1=40, 5弦 A1=45, 4弦 D2=50, 3弦 G2=55, 2弦 B2=59, 1弦 E3=64
+# リストは [6弦, 5弦, 4弦, 3弦, 2弦, 1弦] の順
+STRINGS = [40, 45, 50, 55, 59, 64]
+OPEN_PC = [s % 12 for s in STRINGS]  # 各弦の開放ピッチクラス
+N = None  # ミュート/弾かない弦
+
+# --- ムーバブル・フォーム（バレーコード）テンプレート ---
+# barre(最低ルートのフレット)からの相対フレット。6=6弦ルート系, 5=5弦ルート系。
+# ※sus4は長3度を押さえる弦を +1、add9は重複音の弦を9度へ変更…と、
+#   実際のギターフォームに沿った形でテンプレート化している。
+SHAPES = {
+    'maj':   {6: [0, 2, 2, 1, 0, 0], 5: [N, 0, 2, 2, 2, 0]},   # E / A フォーム
+    'm':     {6: [0, 2, 2, 0, 0, 0], 5: [N, 0, 2, 2, 1, 0]},   # Em / Am フォーム
+    '7':     {6: [0, 2, 0, 1, 0, 0], 5: [N, 0, 2, 0, 2, 0]},   # E7 / A7
+    'maj7':  {6: [0, 2, 1, 1, 0, 0], 5: [N, 0, 2, 1, 2, 0]},   # Emaj7 / Amaj7
+    'm7':    {6: [0, 2, 0, 0, 0, 0], 5: [N, 0, 2, 0, 1, 0]},   # Em7 / Am7
+    'm7b5':  {6: [0, 1, 0, 0, N, N], 5: [N, 0, 1, 0, 1, N]},   # ハーフディミニッシュ
+    'sus4':  {6: [0, 2, 2, 2, 0, 0], 5: [N, 0, 2, 2, 3, 0]},   # 3度を+1して4度に
+    '7sus4': {6: [0, 2, 0, 2, 0, 0], 5: [N, 0, 2, 0, 3, 0]},
+    'add9':  {6: [0, 2, 2, 1, 0, 2], 5: [N, 0, 2, 4, 2, 0]},   # 重複音の弦を9度へ
+    'madd9': {6: [0, 2, 2, 0, 0, 2], 5: [N, 0, 2, 4, 1, 0]},
+    '6':     {6: [0, 2, 2, 1, 2, 0], 5: [N, 0, 2, 2, 2, 2]},
+    'm6':    {6: [0, 2, 2, 0, 2, 0], 5: [N, 0, 2, 2, 1, 2]},
+    'sus2':  {6: None,               5: [N, 0, 2, 2, 0, 0]},
+}
+
+# --- 開放弦を活かしたオープンコード（Lowポジション優先で使用） ---
+# キー: (ルートのピッチクラス, クオリティ) -> [6弦..1弦] の絶対フレット
+OPEN_CHORDS = {
+    (0, 'maj'): [N, 3, 2, 0, 1, 0], (9, 'maj'): [N, 0, 2, 2, 2, 0],
+    (7, 'maj'): [3, 2, 0, 0, 0, 3], (4, 'maj'): [0, 2, 2, 1, 0, 0],
+    (2, 'maj'): [N, N, 0, 2, 3, 2],
+    (9, 'm'):   [N, 0, 2, 2, 1, 0], (4, 'm'):   [0, 2, 2, 0, 0, 0],
+    (2, 'm'):   [N, N, 0, 2, 3, 1],
+    (0, '7'):   [N, 3, 2, 3, 1, 0], (9, '7'):   [N, 0, 2, 0, 2, 0],
+    (7, '7'):   [3, 2, 0, 0, 0, 1], (4, '7'):   [0, 2, 0, 1, 0, 0],
+    (2, '7'):   [N, N, 0, 2, 1, 2], (11, '7'):  [N, 2, 1, 2, 0, 2],
+    (0, 'maj7'): [N, 3, 2, 0, 0, 0], (9, 'maj7'): [N, 0, 2, 1, 2, 0],
+    (7, 'maj7'): [3, 2, 0, 0, 0, 2], (4, 'maj7'): [0, 2, 1, 1, 0, 0],
+    (2, 'maj7'): [N, N, 0, 2, 2, 2], (5, 'maj7'): [N, N, 3, 2, 1, 0],
+    (9, 'm7'):  [N, 0, 2, 0, 1, 0], (4, 'm7'):  [0, 2, 0, 0, 0, 0],
+    (2, 'm7'):  [N, N, 0, 2, 1, 1],
+    (9, 'sus4'): [N, 0, 2, 2, 3, 0], (2, 'sus4'): [N, N, 0, 2, 3, 3],
+    (4, 'sus4'): [0, 2, 2, 2, 0, 0],
+    (0, 'add9'): [N, 3, 2, 0, 3, 0], (2, 'add9'): [N, N, 0, 2, 3, 0],
+}
+
+# サフィックス -> ギターフォームのクオリティキー（未対応はNone＝理論ボイシングへ）
+QUALITY_MAP = {
+    '': 'maj', 'maj': 'maj', 'M': 'maj',
+    'm': 'm', 'min': 'm', '-': 'm',
+    '7': '7',
+    'maj7': 'maj7', 'M7': 'maj7',
+    'm7': 'm7', 'min7': 'm7',
+    'm7b5': 'm7b5', 'ø': 'm7b5', 'm7-5': 'm7b5',
+    'sus4': 'sus4', 'sus': 'sus4',
+    '7sus4': '7sus4',
+    'add9': 'add9', 'madd9': 'madd9',
+    '6': '6', 'm6': 'm6', 'sus2': 'sus2',
+}
+
+
+def suffix_of(symbol: str) -> str:
+    sym = symbol.strip().replace('♭', 'b').replace('♯', '#')
+    m = re.match(r'^[A-Ga-g][#b]*(.*)$', sym)
+    return m.group(1) if m else ''
+
+
+def select_grip(root_pc: int, quality: str, position: str):
+    """
+    ルート/クオリティ/ポジションから、実際のギターの押さえ方
+    （[6弦..1弦]の絶対フレット、Nはミュート）を選ぶ。対応形が無ければ None。
+    """
+    root_pc %= 12
+
+    # Low: まずオープンコードを優先
+    if position == 'Low' and (root_pc, quality) in OPEN_CHORDS:
+        return list(OPEN_CHORDS[(root_pc, quality)])
+
+    shapes = SHAPES.get(quality)
+    if not shapes:
+        return None
+
+    # 各ルート弦でのバレー位置候補（2オクターブ分）
+    cands = []  # (barre_fret, root_string, template)
+    if shapes.get(6) is not None:
+        f = (root_pc - OPEN_PC[0]) % 12
+        cands += [(f, 6, shapes[6]), (f + 12, 6, shapes[6])]
+    if shapes.get(5) is not None:
+        f = (root_pc - OPEN_PC[1]) % 12
+        cands += [(f, 5, shapes[5]), (f + 12, 5, shapes[5])]
+    cands = [c for c in cands if 0 <= c[0] <= 16]
+    if not cands:
+        return None
+
+    if position == 'Low':
+        # 最も低いフレット（同フレットなら6弦ルート優先）
+        cands.sort(key=lambda c: (c[0], 0 if c[1] == 6 else 1))
+        pick = cands[0]
+    elif position == 'Mid':
+        # 5フレット付近。5弦ルート(A/Amフォーム)を優先
+        r5 = [c for c in cands if c[1] == 5 and 2 <= c[0] <= 9]
+        r6 = [c for c in cands if c[1] == 6 and 2 <= c[0] <= 9]
+        pool = r5 or r6 or cands
+        pool.sort(key=lambda c: abs(c[0] - 5))
+        pick = pool[0]
+    else:  # High
+        # 8フレット以上。6弦ルート(E/Emフォーム)を優先
+        r6 = [c for c in cands if c[1] == 6 and 7 <= c[0] <= 15]
+        r5 = [c for c in cands if c[1] == 5 and 7 <= c[0] <= 15]
+        pool = r6 or r5 or cands
+        pool.sort(key=lambda c: abs(c[0] - 10))
+        pick = pool[0]
+
+    barre, _rs, tpl = pick
+    return [(barre + off) if off is not None else None for off in tpl]
+
+
+def grip_to_notes(frets):
+    """[6弦..1弦]の絶対フレット列 -> MIDIノート(昇順)。"""
+    notes = []
+    for i, f in enumerate(frets):
+        if f is None:
+            continue
+        notes.append(STRINGS[i] + f)
+    return sorted(set(notes))
+
+
+def interval_voicing(root_pc: int, intervals, position: str):
+    """ギターフォーム未対応コード用の理論ベースのフォールバック・ボイシング。"""
+    root_low = 40 + ((root_pc - OPEN_PC[0]) % 12)  # 40..51（低音弦域）
+    if position == 'High':
+        root_low += 12
+    notes = [root_low + iv for iv in intervals] + [root_low - 12]  # ダブルルート
+    return sorted(set(notes))
+
+
+def get_chord_notes(symbol: str, position: str):
+    """コード記号＋ポジションから、実際に鳴らすMIDIノート列（昇順）を返す。"""
+    parsed = parse_chord(symbol)
+    if parsed is None:
+        return []
+    root_pc, intervals, _norm, _ok = parsed
+    quality = QUALITY_MAP.get(suffix_of(symbol))
+    if quality is not None:
+        grip = select_grip(root_pc, quality, position)
+        if grip:
+            notes = grip_to_notes(grip)
+            if notes:
+                return notes
+    return interval_voicing(root_pc, intervals, position)
+
+
+def grip_text(symbol: str, position: str):
+    """押さえ方を [×,3,5,5,5,3] 形式の文字列で返す（フォーム不明ならNone）。"""
+    parsed = parse_chord(symbol)
+    if parsed is None:
+        return None
+    root_pc = parsed[0]
+    quality = QUALITY_MAP.get(suffix_of(symbol))
+    if quality is None:
+        return None
+    grip = select_grip(root_pc, quality, position)
+    if not grip:
+        return None
+    return '[' + ', '.join('×' if f is None else str(f) for f in grip) + ']'
+
+
+# ---------------------------------------------------------------------------
+# コード一覧の生成
+# ---------------------------------------------------------------------------
+def build_chord_sets(root_pc: int, is_minor: bool, use_seventh: bool):
+    """
+    各カテゴリのコードを生成。
+    返り値: dict[str, list[(degree_label, root_name, suffix)]]
+    """
+    uf = use_flats_for(root_pc, is_minor)
+    scale = NAT_MINOR_SCALE if is_minor else MAJOR_SCALE
+    degrees = MINOR_DEGREES if is_minor else MAJOR_DEGREES
+    quals = (MINOR_7TH_QUAL if use_seventh else MINOR_TRIAD_QUAL) if is_minor \
+        else (MAJOR_7TH_QUAL if use_seventh else MAJOR_TRIAD_QUAL)
+
+    sets = {}
+
+    # --- ダイアトニックコード ---
+    diatonic = []
+    degree_roots = []
+    for i, step in enumerate(scale):
+        pc = (root_pc + step) % 12
+        degree_roots.append(pc)
+        diatonic.append((degrees[i], spell(pc, uf), quals[i]))
+    sets['diatonic'] = diatonic
+
+    # --- セカンダリードミナント (各ダイアトニックへ向かうV7) ---
+    secondary = []
+    if is_minor:
+        target_idx = [2, 3, 4, 5, 6]  # bIII, iv, v, bVI, bVII へ
+    else:
+        target_idx = [1, 2, 3, 4, 5]  # ii, iii, IV, V, vi へ
+    for idx in target_idx:
+        target_pc = degree_roots[idx]
+        dom_pc = (target_pc + 7) % 12  # 完全5度上 = そのコードのドミナント
+        label = f'V7/{degrees[idx]}'
+        secondary.append((label, spell(dom_pc, uf), '7'))
+    sets['secondary'] = secondary
+
+    # --- 借用コード ---
+    borrowed = []
+    if not is_minor:
+        # 同主短調からの借用（J-POP頻出）
+        borrowed.append(('iv (m7)',  spell((root_pc + 5) % 12, uf), 'm7'))
+        borrowed.append(('♭VI maj7', spell((root_pc + 8) % 12, True), 'maj7'))
+        borrowed.append(('♭VII 7',   spell((root_pc + 10) % 12, True), '7'))
+        borrowed.append(('♭III maj7',spell((root_pc + 3) % 12, True), 'maj7'))
+        borrowed.append(('iiø',      spell((root_pc + 2) % 12, uf), 'm7b5'))
+        borrowed.append(('iv',       spell((root_pc + 5) % 12, uf), 'm'))
+    else:
+        # 同主長調からの借用 + 和声的短音階のドミナント
+        borrowed.append(('V7',        spell((root_pc + 7) % 12, uf), '7'))
+        borrowed.append(('IV (major)',spell((root_pc + 5) % 12, uf), ''))
+        borrowed.append(('II7',       spell((root_pc + 2) % 12, uf), '7'))
+        borrowed.append(('♭II maj7',  spell((root_pc + 1) % 12, True), 'maj7'))
+        borrowed.append(('IVmaj7',    spell((root_pc + 5) % 12, uf), 'maj7'))
+    sets['borrowed'] = borrowed
+
+    # --- 裏コード (トライトーン・サブスティチューション) ---
+    tritone = []
+    # V7 の代理 = 半音上のドミナント (subV/I = ♭II7)
+    subs = [('subV/I', 0), ('subV/ii', 1), ('subV/V', 4), ('subV/vi', 5)] if not is_minor \
+        else [('subV/i', 0), ('subV/iv', 3), ('subV/V', 4), ('subV/♭VI', 5)]
+    for label, idx in subs:
+        target_pc = degree_roots[idx]
+        sub_pc = (target_pc + 1) % 12  # ターゲットの半音上のドミナント
+        tritone.append((label, spell(sub_pc, True), '7'))
+    sets['tritone'] = tritone
+
+    return sets
+
+
+# ---------------------------------------------------------------------------
+# MIDI 生成（ギターらしいボイシング）
+# ---------------------------------------------------------------------------
+def build_midi(symbols, bpm=120, position='Mid'):
+    """
+    コード進行(シンボルのリスト)を 1小節=4拍の白玉でMIDI化。
+    - ボイシング: 選択ポジションのギターの実際の押さえ方（弦ごとのMIDIノート）
+    - ストラム: 低音弦→高音弦へ発音タイミングを20〜30msずらす
+    - ゆらぎ: ベロシティを100前後でランダムに
+    """
+    TPB = 480
+    BAR = TPB * 4  # 4拍 = 全音符
+    ticks_per_ms = TPB * bpm / 60000.0
+
+    mid = MidiFile(ticks_per_beat=TPB)
+    track = MidiTrack()
+    mid.tracks.append(track)
+    track.append(MetaMessage('set_tempo', tempo=bpm2tempo(bpm), time=0))
+    track.append(MetaMessage('track_name', name='Guitar Chord Helper', time=0))
+    track.append(Message('program_change', program=27, time=0))  # 27: Electric Guitar (clean)
+
+    events = []  # (abs_tick, order, type, note, velocity)
+    skipped = []
+
+    for bar, symbol in enumerate(symbols):
+        parsed = parse_chord(symbol)
+        if parsed is None:
+            continue
+        if not parsed[3]:
+            skipped.append(symbol)
+
+        # 実際のギターの運指から弦ごとのMIDIノートを取得（低音弦→高音弦）
+        notes = get_chord_notes(symbol, position)
+        if not notes:
+            continue
+
+        bar_start = bar * BAR
+        cum = 0
+        for i, note in enumerate(notes):
+            if i > 0:
+                # ストラムの時間差（20〜30ms）を累積
+                cum += int(round(random.randint(20, 30) * ticks_per_ms))
+            on_tick = bar_start + cum
+            off_tick = bar_start + BAR - 10  # 小節の終わりで一斉にリリース（少し手前）
+            vel = max(1, min(127, int(random.gauss(100, 6))))  # 100前後のゆらぎ
+            events.append((on_tick, 1, 'on', note, vel))
+            events.append((off_tick, 0, 'off', note, 0))
+
+    # 絶対時刻でソートして delta time に変換（同時刻は note_off を先に）
+    events.sort(key=lambda e: (e[0], e[1]))
+    last = 0
+    for abs_tick, _order, etype, note, vel in events:
+        delta = abs_tick - last
+        last = abs_tick
+        if etype == 'on':
+            track.append(Message('note_on', note=note, velocity=vel, time=delta))
+        else:
+            track.append(Message('note_off', note=note, velocity=0, time=delta))
+
+    buf = io.BytesIO()
+    mid.save(file=buf)
+    return buf.getvalue(), skipped
+
+
+# ---------------------------------------------------------------------------
+# 音声プレビュー（ブラウザ再生用のWAVをその場で合成）
+# ---------------------------------------------------------------------------
+def synth_chord_wav(symbol, position='Mid', sr=22050, dur=1.4):
+    """
+    コードの構成音から「ジャカジャーン」と鳴るWAVバイト列を合成。
+    - get_chord_notes で、選択ポジションのギターの実際の押さえ方（弦ごとの音）を取得
+    - ストラム風に各弦の発音を少しずつ遅らせる
+    - 撥弦をイメージした減衰エンベロープ＋わずかな倍音
+    """
+    midis = get_chord_notes(symbol, position)
+    if not midis:
+        return None
+
+    n = int(sr * dur)
+    audio = np.zeros(n, dtype=np.float32)
+    strum = 0.030  # 低音→高音へ約30msずつ遅らせる
+
+    for i, m in enumerate(midis):
+        freq = 440.0 * 2 ** ((m - 69) / 12.0)
+        d = int(i * strum * sr)
+        if d >= n:
+            break
+        tt = np.arange(n - d) / sr
+        env = np.exp(-3.2 * tt)                         # 撥弦の減衰
+        tone = np.sin(2 * np.pi * freq * tt) \
+            + 0.25 * np.sin(2 * np.pi * 2 * freq * tt)  # 軽い倍音で芯を足す
+        audio[d:] += (tone * env) / len(midis)
+
+    # 末尾の小さなフェードでプチノイズを防止
+    fade = min(int(0.02 * sr), n)
+    if fade > 0:
+        audio[-fade:] *= np.linspace(1.0, 0.0, fade)
+
+    peak = float(np.max(np.abs(audio))) or 1.0
+    pcm = np.clip(audio / peak * 0.9, -1.0, 1.0)
+    pcm = (pcm * 32767).astype('<i2')
+
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Streamlit UI
+# ---------------------------------------------------------------------------
+st.set_page_config(page_title='Guitar Chord Helper', page_icon='🎸', layout='wide')
+
+st.markdown("""
+<style>
+.stButton > button { width: 100%; font-weight: 600; }
+div[data-testid="stHorizontalBlock"] { gap: 0.4rem; }
+.prog-chip {
+    display:inline-block; padding:6px 12px; margin:3px;
+    background:#2b2f3a; color:#fafafa; border-radius:8px;
+    font-family: monospace; font-size:1.05rem; border:1px solid #444;
+}
+/* プレビュー用のオーディオプレイヤーは画面を汚さないよう非表示にする */
+#chord-preview-audio + div [data-testid="stAudio"],
+#chord-preview-audio ~ div [data-testid="stAudio"] {
+    height: 0 !important; min-height: 0 !important;
+    margin: 0 !important; padding: 0 !important; overflow: hidden;
+}
+</style>
+""", unsafe_allow_html=True)
+
+st.title('🎸 Guitar Chord Helper')
+st.caption('キーとポジションを選んでコードをポチポチ → 実際のギター運指のボイシングで試聴＆MIDI書き出し')
+
+if 'progression' not in st.session_state:
+    st.session_state.progression = []
+if 'preview_symbol' not in st.session_state:
+    st.session_state.preview_symbol = None
+
+# --- サイドバー（キー設定） ---
+with st.sidebar:
+    st.header('🎼 キー設定')
+    key_label = st.selectbox('キー (Root)', [k[0] for k in KEY_OPTIONS], index=0)
+    root_pc = dict(KEY_OPTIONS)[key_label]
+    mode = st.radio('スケール', ['メジャー', 'マイナー'], horizontal=True)
+    is_minor = (mode == 'マイナー')
+    seventh_mode = st.radio('ダイアトニックの基本形', ['トライアド (3和音)', '7th (4和音)'], index=1)
+    use_seventh = seventh_mode.startswith('7th')
+
+    st.divider()
+    st.header('🎸 演奏ポジション')
+    POSITION_LABELS = {
+        'Low':  'ローコード / 開放弦フォーム (Low)',
+        'Mid':  '5フレット付近 / A・Dmフォーム (Mid)',
+        'High': '8フレット以上 / E・Amフォーム (High)',
+    }
+    position = st.radio(
+        'コードフォーム',
+        ['Low', 'Mid', 'High'],
+        format_func=lambda p: POSITION_LABELS[p],
+        index=0,
+    )
+
+    st.divider()
+    st.header('🎚 出力設定')
+    bpm = st.slider('テンポ (BPM)', 40, 200, 120, 5)
+
+    st.divider()
+    st.caption('💡 装飾を選んでからコードボタンを押すと、その装飾が適用されて進行に追加されます。')
+
+# --- 装飾セレクタ ---
+st.subheader('🎛 装飾（バリエーション）')
+deco = st.radio(
+    '選んだ状態でコードを押すと反映されます',
+    ['Base', '7th', 'sus4', 'add9'],
+    horizontal=True,
+    label_visibility='collapsed',
+)
+deco_help = {
+    'Base': 'そのままのコード',
+    '7th':  'セブンスを付加（I→maj7, ii→m7, V→7 …）',
+    'sus4': '3度を4度に（〜sus4 / 7sus4）',
+    'add9': '9度を追加（〜add9）',
+}
+st.caption(f'現在の装飾: **{deco}** — {deco_help[deco]}')
+
+# --- コードボタン群 ---
+chord_sets = build_chord_sets(root_pc, is_minor, use_seventh)
+
+SECTION_META = [
+    ('diatonic',  '🟢 ダイアトニックコード', '調の中心となる基本コード'),
+    ('secondary', '🟡 セカンダリードミナント', '各コードへ向かう推進力のあるドミナント7th'),
+    ('borrowed',  '🔵 借用コード', 'J-POPで多用される切ない響き（同主調から借用）'),
+    ('tritone',   '🟣 裏コード', 'V7の代わりに使える半音上のドミナント代理'),
+]
+
+
+def render_section(key, title, desc):
+    chords = chord_sets[key]
+    st.markdown(f'#### {title}')
+    st.caption(desc)
+    cols = st.columns(len(chords))
+    for i, (label, root_name, suffix) in enumerate(chords):
+        final_suffix = decorate(suffix, deco)
+        symbol = f'{root_name}{final_suffix}'
+        with cols[i]:
+            if st.button(symbol, key=f'{key}_{i}', help=f'度数: {label}'):
+                st.session_state.progression.append(symbol)
+                st.session_state.preview_symbol = symbol  # クリックで音声プレビュー
+        st.markdown(
+            f"<div style='text-align:center;font-size:0.72rem;color:#888;margin-top:-6px'>{label}</div>",
+            unsafe_allow_html=True,
+        )
+
+
+for key, title, desc in SECTION_META:
+    render_section(key, title, desc)
+    st.write('')
+
+# --- 音声プレビュー（直前に押したコードを自動再生） ---
+if st.session_state.preview_symbol:
+    sym = st.session_state.preview_symbol
+    gt = grip_text(sym, position)
+    pos_note = f'　運指[6→1弦]: {gt}' if gt else '　（テンション系フォーム）'
+    st.caption(f'🔊 プレビュー中: **{sym}** ／ {POSITION_LABELS[position]}{pos_note}')
+    st.markdown("<div id='chord-preview-audio'></div>", unsafe_allow_html=True)
+    wav = synth_chord_wav(sym, position)
+    if wav:
+        st.audio(wav, format='audio/wav', autoplay=True)
+
+st.divider()
+
+# --- コード進行パネル ---
+st.subheader('📝 コード進行')
+
+prog = st.session_state.progression
+if prog:
+    chips = ''.join(f"<span class='prog-chip'>{c}</span>" for c in prog)
+    st.markdown(chips, unsafe_allow_html=True)
+else:
+    st.info('上のボタンを押すか、下のテキスト欄に入力してコード進行を作りましょう。')
+
+c1, c2, c3 = st.columns([1, 1, 4])
+with c1:
+    if st.button('↩ 一つ戻す', disabled=not prog):
+        if prog:
+            prog.pop()
+            st.session_state.preview_symbol = None
+            st.rerun()
+with c2:
+    if st.button('🗑 クリア', disabled=not prog):
+        st.session_state.progression = []
+        st.session_state.preview_symbol = None
+        st.rerun()
+
+# --- 手動テキスト入力 ---
+st.markdown('**テキストで微調整**（スペース区切り。例: `C G Am F` / `Cmaj7 A7 Dm7 G7`）')
+tcol1, tcol2 = st.columns([5, 1])
+with tcol1:
+    text_value = st.text_input(
+        'progression text',
+        value=' '.join(prog),
+        label_visibility='collapsed',
+    )
+with tcol2:
+    if st.button('反映', use_container_width=True):
+        st.session_state.progression = text_value.split()
+        st.session_state.preview_symbol = None
+        st.rerun()
+
+st.divider()
+
+# --- MIDI生成 / ダウンロード ---
+st.subheader('🎹 MIDI生成 & ダウンロード')
+
+gcol1, gcol2 = st.columns([1, 3])
+with gcol1:
+    generate = st.button('🎸 MIDI生成', type='primary', disabled=not prog, use_container_width=True)
+
+if generate and prog:
+    midi_bytes, skipped = build_midi(prog, bpm=bpm, position=position)
+    st.session_state.midi_bytes = midi_bytes
+    st.session_state.midi_skipped = skipped
+    st.session_state.midi_prog = list(prog)
+    st.session_state.preview_symbol = None
+
+if st.session_state.get('midi_bytes'):
+    skipped = st.session_state.get('midi_skipped', [])
+    if skipped:
+        st.warning('解釈できなかったコードは長三和音として処理しました: ' + ', '.join(sorted(set(skipped))))
+    st.success(f'生成完了！ {len(st.session_state.get("midi_prog", []))} 小節 / {bpm} BPM')
+    st.download_button(
+        label='⬇ chord_progression.mid をダウンロード',
+        data=st.session_state.midi_bytes,
+        file_name='chord_progression.mid',
+        mime='audio/midi',
+        type='primary',
+    )
+
+st.caption('ボイシング: 選択ポジションの実際のギター運指（弦×フレット）＋ストラム（低音弦→高音弦へ20〜30msの時間差）＋ベロシティのゆらぎで、リアルな白玉を生成します。')
