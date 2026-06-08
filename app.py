@@ -322,35 +322,80 @@ def interval_voicing(root_pc: int, intervals, position: str):
     return sorted(set(notes))
 
 
+def split_slash(symbol: str):
+    """'C/E' -> ('C', 'E')、スラッシュ無しは (symbol, None)。"""
+    s = symbol.strip()
+    if '/' in s:
+        a, _, b = s.partition('/')
+        return a.strip(), b.strip()
+    return s, None
+
+
+def bass_note_midi(bass_pc: int):
+    """指定ベース音を、低音弦（6弦E優先→5弦A）でできるだけ低く鳴らすMIDIノート。"""
+    c6 = STRINGS[0] + ((bass_pc - OPEN_PC[0]) % 12)  # 6弦上（40..51）
+    c5 = STRINGS[1] + ((bass_pc - OPEN_PC[1]) % 12)  # 5弦上（45..56）
+    return min(c6, c5)
+
+
+def chord_is_known(symbol: str) -> bool:
+    """コード（分数コード含む）が解釈可能かどうか。"""
+    chord_part, bass = split_slash(symbol)
+    ok = parse_chord(chord_part) is not None and parse_chord(chord_part)[3]
+    if bass:
+        b = bass.replace('♭', 'b').replace('♯', '#')
+        ok = ok and re.match(r'^[A-Ga-g][#b]?$', b) is not None
+    return bool(ok)
+
+
 def get_chord_notes(symbol: str, position: str):
-    """コード記号＋ポジションから、実際に鳴らすMIDIノート列（昇順）を返す。"""
-    parsed = parse_chord(symbol)
+    """
+    コード記号（分数コード対応）＋ポジションから、鳴らすMIDIノート列（昇順）を返す。
+    分数コード（C/E 等）は、スラッシュ右側の音を最低音（ベース）に強制する。
+    """
+    chord_part, bass = split_slash(symbol)
+    parsed = parse_chord(chord_part)
     if parsed is None:
         return []
     root_pc, intervals, _norm, _ok = parsed
-    quality = QUALITY_MAP.get(suffix_of(symbol))
+
+    notes = None
+    quality = QUALITY_MAP.get(suffix_of(chord_part))
     if quality is not None:
         grip = select_grip(root_pc, quality, position)
         if grip:
-            notes = grip_to_notes(grip)
-            if notes:
-                return notes
-    return interval_voicing(root_pc, intervals, position)
+            g = grip_to_notes(grip)
+            if g:
+                notes = g
+    if notes is None:
+        notes = interval_voicing(root_pc, intervals, position)
+
+    # --- 分数コード: 指定ベース音を最低音に差し替え ---
+    if bass:
+        bp = parse_chord(bass)
+        if bp is not None:
+            bmidi = bass_note_midi(bp[0])
+            notes = [bmidi] + [n for n in set(notes) if n > bmidi]
+
+    return sorted(set(notes))
 
 
 def grip_text(symbol: str, position: str):
     """押さえ方を [×,3,5,5,5,3] 形式の文字列で返す（フォーム不明ならNone）。"""
-    parsed = parse_chord(symbol)
+    chord_part, bass = split_slash(symbol)
+    parsed = parse_chord(chord_part)
     if parsed is None:
         return None
-    root_pc = parsed[0]
-    quality = QUALITY_MAP.get(suffix_of(symbol))
+    quality = QUALITY_MAP.get(suffix_of(chord_part))
     if quality is None:
         return None
-    grip = select_grip(root_pc, quality, position)
+    grip = select_grip(parsed[0], quality, position)
     if not grip:
         return None
-    return '[' + ', '.join('×' if f is None else str(f) for f in grip) + ']'
+    txt = '[' + ', '.join('×' if f is None else str(f) for f in grip) + ']'
+    if bass:
+        txt += f'  (bass={bass})'
+    return txt
 
 
 # ---------------------------------------------------------------------------
@@ -427,15 +472,15 @@ def build_chord_sets(root_pc: int, is_minor: bool, use_seventh: bool):
 # ---------------------------------------------------------------------------
 # MIDI 生成（ギターらしいボイシング）
 # ---------------------------------------------------------------------------
-def build_midi(symbols, bpm=120, position='Mid'):
+def build_midi(items, bpm=120, position='Mid'):
     """
-    コード進行(シンボルのリスト)を 1小節=4拍の白玉でMIDI化。
-    - ボイシング: 選択ポジションのギターの実際の押さえ方（弦ごとのMIDIノート）
+    コード進行をMIDI化。items は (symbol, beats) のリスト。
+    - 長さ: コードごとの拍数（4=全音符, 2=2分, 1=4分, 0.5=8分）だけ鳴らして次へ
+    - ボイシング: 選択ポジションのギターの実際の押さえ方（分数コード対応）
     - ストラム: 低音弦→高音弦へ発音タイミングを20〜30msずらす
     - ゆらぎ: ベロシティを100前後でランダムに
     """
     TPB = 480
-    BAR = TPB * 4  # 4拍 = 全音符
     ticks_per_ms = TPB * bpm / 60000.0
 
     mid = MidiFile(ticks_per_beat=TPB)
@@ -448,29 +493,31 @@ def build_midi(symbols, bpm=120, position='Mid'):
     events = []  # (abs_tick, order, type, note, velocity)
     skipped = []
 
-    for bar, symbol in enumerate(symbols):
-        parsed = parse_chord(symbol)
-        if parsed is None:
-            continue
-        if not parsed[3]:
+    cursor = 0  # 現在の絶対tick位置
+    for symbol, beats in items:
+        dur = max(1, int(round(beats * TPB)))  # この音符の長さ(tick)
+        if not chord_is_known(symbol):
             skipped.append(symbol)
 
         # 実際のギターの運指から弦ごとのMIDIノートを取得（低音弦→高音弦）
-        notes = get_chord_notes(symbol, position)
+        notes = sorted(get_chord_notes(symbol, position))
         if not notes:
+            cursor += dur
             continue
 
-        bar_start = bar * BAR
+        start = cursor
+        gap = min(12, max(1, dur // 8))  # 次の音符との間に僅かな隙間
         cum = 0
         for i, note in enumerate(notes):
             if i > 0:
                 # ストラムの時間差（20〜30ms）を累積
                 cum += int(round(random.randint(20, 30) * ticks_per_ms))
-            on_tick = bar_start + cum
-            off_tick = bar_start + BAR - 10  # 小節の終わりで一斉にリリース（少し手前）
+            on_tick = min(start + cum, start + dur - 2)  # 音符内に収める
+            off_tick = max(on_tick + 1, start + dur - gap)
             vel = max(1, min(127, int(random.gauss(100, 6))))  # 100前後のゆらぎ
             events.append((on_tick, 1, 'on', note, vel))
             events.append((off_tick, 0, 'off', note, 0))
+        cursor += dur
 
     # 絶対時刻でソートして delta time に変換（同時刻は note_off を先に）
     events.sort(key=lambda e: (e[0], e[1]))
@@ -491,16 +538,19 @@ def build_midi(symbols, bpm=120, position='Mid'):
 # ---------------------------------------------------------------------------
 # 音声プレビュー（ブラウザ再生用のWAVをその場で合成）
 # ---------------------------------------------------------------------------
-def synth_chord_wav(symbol, position='Mid', sr=22050, dur=1.4):
+def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050):
     """
     コードの構成音から「ジャカジャーン」と鳴るWAVバイト列を合成。
-    - get_chord_notes で、選択ポジションのギターの実際の押さえ方（弦ごとの音）を取得
-    - ストラム風に各弦の発音を少しずつ遅らせる
-    - 撥弦をイメージした減衰エンベロープ＋わずかな倍音
+    - get_chord_notes で、選択ポジションのギターの実際の押さえ方（分数コード対応）を取得
+    - 音符の長さ(beats)に応じて鳴る時間を調整
+    - ストラム風に各弦の発音を少しずつ遅らせ、撥弦の減衰＋倍音を付与
     """
     midis = get_chord_notes(symbol, position)
     if not midis:
         return None
+
+    # 拍数→秒（試聴しやすいよう下限/上限でクランプ）
+    dur = min(3.0, max(0.6, beats * 60.0 / bpm + 0.35))
 
     n = int(sr * dur)
     audio = np.zeros(n, dtype=np.float32)
@@ -562,9 +612,57 @@ st.title('🎸 Guitar Chord Helper')
 st.caption('キーとポジションを選んでコードをポチポチ → 実際のギター運指のボイシングで試聴＆MIDI書き出し')
 
 if 'progression' not in st.session_state:
-    st.session_state.progression = []
+    st.session_state.progression = []   # [(symbol, beats), ...]
 if 'preview_symbol' not in st.session_state:
     st.session_state.preview_symbol = None
+if 'preview_beats' not in st.session_state:
+    st.session_state.preview_beats = 4.0
+
+# --- リズム（音符の長さ）の定義 ---
+NOTE_LENGTHS = {
+    '1小節（全音符）': 4.0,
+    '2拍（2分音符）': 2.0,
+    '1拍（4分音符）': 1.0,
+    '0.5拍（8分音符）': 0.5,
+}
+BEAT_LABEL = {4.0: '1小節', 2.0: '2拍', 1.0: '1拍', 0.5: '½拍'}
+
+
+def beats_label(b):
+    return BEAT_LABEL.get(float(b), f'{b:g}拍')
+
+
+def norm_items(raw, default_beats=4.0):
+    """進行データを (symbol, beats) のタプルに正規化（旧形式の文字列にも対応）。"""
+    out = []
+    for it in raw:
+        if isinstance(it, (tuple, list)) and len(it) == 2:
+            out.append((str(it[0]), float(it[1])))
+        else:
+            out.append((str(it), default_beats))
+    return out
+
+
+def fmt_prog_text(items):
+    """[(C,1.0),(G,0.5)] -> 'C@1 G@0.5'。"""
+    return ' '.join(f'{s}@{b:g}' for s, b in items)
+
+
+def parse_prog_text(text, default_beats):
+    """'C@1 G@0.5 Am' を [(symbol, beats)] に。@省略時は default_beats。"""
+    items = []
+    for tok in text.split():
+        sym, beats = tok, default_beats
+        if '@' in tok:
+            s, _, b = tok.rpartition('@')
+            try:
+                beats = float(b)
+                sym = s
+            except ValueError:
+                sym = tok
+        if sym:
+            items.append((sym, beats))
+    return items
 
 # --- サイドバー（キー設定） ---
 with st.sidebar:
@@ -597,21 +695,30 @@ with st.sidebar:
     st.divider()
     st.caption('💡 装飾を選んでからコードボタンを押すと、その装飾が適用されて進行に追加されます。')
 
-# --- 装飾セレクタ ---
-st.subheader('🎛 装飾（バリエーション）')
-deco = st.radio(
-    '選んだ状態でコードを押すと反映されます',
-    ['Base', '7th', 'sus4', 'add9'],
-    horizontal=True,
-    label_visibility='collapsed',
-)
-deco_help = {
-    'Base': 'そのままのコード',
-    '7th':  'セブンスを付加（I→maj7, ii→m7, V→7 …）',
-    'sus4': '3度を4度に（〜sus4 / 7sus4）',
-    'add9': '9度を追加（〜add9）',
-}
-st.caption(f'現在の装飾: **{deco}** — {deco_help[deco]}')
+# --- 装飾セレクタ ＆ リズム（音符の長さ）セレクタ ---
+dcol, rcol = st.columns([3, 2])
+with dcol:
+    st.subheader('🎛 装飾（バリエーション）')
+    deco = st.radio(
+        '選んだ状態でコードを押すと反映されます',
+        ['Base', '7th', 'sus4', 'add9'],
+        horizontal=True,
+        label_visibility='collapsed',
+    )
+    deco_help = {
+        'Base': 'そのままのコード',
+        '7th':  'セブンスを付加（I→maj7, ii→m7, V→7 …）',
+        'sus4': '3度を4度に（〜sus4 / 7sus4）',
+        'add9': '9度を追加（〜add9）',
+    }
+    st.caption(f'現在の装飾: **{deco}** — {deco_help[deco]}')
+with rcol:
+    st.subheader('🥁 音符の長さ（リズム）')
+    length_label = st.selectbox(
+        'note length', list(NOTE_LENGTHS.keys()), index=0, label_visibility='collapsed',
+    )
+    note_beats = NOTE_LENGTHS[length_label]
+    st.caption(f'クリックすると **{length_label}** の長さで追加されます。同じコードを連打すれば、その長さで刻めます。')
 
 # --- コードボタン群 ---
 chord_sets = build_chord_sets(root_pc, is_minor, use_seventh)
@@ -634,8 +741,10 @@ def render_section(key, title, desc):
         symbol = f'{root_name}{final_suffix}'
         with cols[i]:
             if st.button(symbol, key=f'{key}_{i}', help=f'度数: {label}'):
-                st.session_state.progression.append(symbol)
+                # 選択中の音符の長さ(beats)も一緒に保存
+                st.session_state.progression.append((symbol, note_beats))
                 st.session_state.preview_symbol = symbol  # クリックで音声プレビュー
+                st.session_state.preview_beats = note_beats
         st.markdown(
             f"<div style='text-align:center;font-size:0.72rem;color:#888;margin-top:-6px'>{label}</div>",
             unsafe_allow_html=True,
@@ -649,11 +758,12 @@ for key, title, desc in SECTION_META:
 # --- 音声プレビュー（直前に押したコードを自動再生） ---
 if st.session_state.preview_symbol:
     sym = st.session_state.preview_symbol
+    pbeats = st.session_state.get('preview_beats', 4.0)
     gt = grip_text(sym, position)
     pos_note = f'　運指[6→1弦]: {gt}' if gt else '　（テンション系フォーム）'
-    st.caption(f'🔊 プレビュー中: **{sym}** ／ {POSITION_LABELS[position]}{pos_note}')
+    st.caption(f'🔊 プレビュー中: **{sym}** ［{beats_label(pbeats)}］ ／ {POSITION_LABELS[position]}{pos_note}')
     st.markdown("<div id='chord-preview-audio'></div>", unsafe_allow_html=True)
-    wav = synth_chord_wav(sym, position)
+    wav = synth_chord_wav(sym, position, beats=pbeats, bpm=bpm)
     if wav:
         st.audio(wav, format='audio/wav', autoplay=True)
 
@@ -662,10 +772,18 @@ st.divider()
 # --- コード進行パネル ---
 st.subheader('📝 コード進行')
 
-prog = st.session_state.progression
+prog = norm_items(st.session_state.progression)
+st.session_state.progression = prog  # 正規化を反映
 if prog:
-    chips = ''.join(f"<span class='prog-chip'>{c}</span>" for c in prog)
+    chips = ''.join(
+        f"<span class='prog-chip'>{s}"
+        f"<span style='font-size:0.72rem;color:#9aa;margin-left:6px'>{beats_label(b)}</span>"
+        f"</span>"
+        for s, b in prog
+    )
     st.markdown(chips, unsafe_allow_html=True)
+    total_beats = sum(b for _, b in prog)
+    st.caption(f'合計 {len(prog)} コード ／ {total_beats:g} 拍（約 {total_beats / 4:g} 小節）')
 else:
     st.info('上のボタンを押すか、下のテキスト欄に入力してコード進行を作りましょう。')
 
@@ -683,17 +801,21 @@ with c2:
         st.rerun()
 
 # --- 手動テキスト入力 ---
-st.markdown('**テキストで微調整**（スペース区切り。例: `C G Am F` / `Cmaj7 A7 Dm7 G7`）')
+st.markdown(
+    '**テキストで微調整**（スペース区切り）　'
+    '・分数コード: `C/E` `Am7/G`　'
+    '・長さ指定: `コード@拍数`（例: `C@1 G@0.5 Am@2`）。`@`省略時は上で選んだ長さ。'
+)
 tcol1, tcol2 = st.columns([5, 1])
 with tcol1:
     text_value = st.text_input(
         'progression text',
-        value=' '.join(prog),
+        value=fmt_prog_text(prog),
         label_visibility='collapsed',
     )
 with tcol2:
     if st.button('反映', use_container_width=True):
-        st.session_state.progression = text_value.split()
+        st.session_state.progression = parse_prog_text(text_value, note_beats)
         st.session_state.preview_symbol = None
         st.rerun()
 
@@ -717,7 +839,9 @@ if st.session_state.get('midi_bytes'):
     skipped = st.session_state.get('midi_skipped', [])
     if skipped:
         st.warning('解釈できなかったコードは長三和音として処理しました: ' + ', '.join(sorted(set(skipped))))
-    st.success(f'生成完了！ {len(st.session_state.get("midi_prog", []))} 小節 / {bpm} BPM')
+    mprog = st.session_state.get('midi_prog', [])
+    mbeats = sum(b for _, b in mprog) if mprog else 0
+    st.success(f'生成完了！ {len(mprog)} コード ／ {mbeats:g} 拍（約 {mbeats / 4:g} 小節）／ {bpm} BPM')
     st.download_button(
         label='⬇ chord_progression.mid をダウンロード',
         data=st.session_state.midi_bytes,
@@ -726,4 +850,4 @@ if st.session_state.get('midi_bytes'):
         type='primary',
     )
 
-st.caption('ボイシング: 選択ポジションの実際のギター運指（弦×フレット）＋ストラム（低音弦→高音弦へ20〜30msの時間差）＋ベロシティのゆらぎで、リアルな白玉を生成します。')
+st.caption('ボイシング: 選択ポジションの実際のギター運指（弦×フレット・分数コード対応）＋指定リズム（音符の長さ）＋ストラム（低音弦→高音弦へ20〜30msの時間差）＋ベロシティのゆらぎで、リアルな演奏を生成します。')
