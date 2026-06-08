@@ -322,6 +322,15 @@ def interval_voicing(root_pc: int, intervals, position: str):
     return sorted(set(notes))
 
 
+# ブラッシング（カッティングの「チャッ」という消音）用の弦群＝全開放弦をミュート
+DEFAULT_MUTE_NOTES = list(STRINGS)
+
+
+def is_brush(symbol) -> bool:
+    """ブラッシング(消音ストローク)を表すトークンか。"""
+    return str(symbol).strip().lower() in {'x', '×'}
+
+
 def split_slash(symbol: str):
     """'C/E' -> ('C', 'E')、スラッシュ無しは (symbol, None)。"""
     s = symbol.strip()
@@ -340,6 +349,8 @@ def bass_note_midi(bass_pc: int):
 
 def chord_is_known(symbol: str) -> bool:
     """コード（分数コード含む）が解釈可能かどうか。"""
+    if is_brush(symbol):
+        return True  # ブラッシングは意図的な要素
     chord_part, bass = split_slash(symbol)
     ok = parse_chord(chord_part) is not None and parse_chord(chord_part)[3]
     if bass:
@@ -470,6 +481,37 @@ def build_chord_sets(root_pc: int, is_minor: bool, use_seventh: bool):
 
 
 # ---------------------------------------------------------------------------
+# 定番コード進行（キーに合わせて自動生成）
+# ---------------------------------------------------------------------------
+# (ラベル, 1コードあたりの拍数, [(メジャートニックからの半音, クオリティ), ...])
+# メジャー長音階の度数→半音: I=0, II=2, III=4, IV=5, V=7, VI=9, VII=11
+FAMOUS_PROGRESSIONS = {
+    '👑 王道進行': ('IV→V→III7→VIm', 4.0,
+                  [(5, ''), (7, ''), (4, '7'), (9, 'm')]),
+    '🌃 小室進行': ('VIm→IV→V→I', 4.0,
+                  [(9, 'm'), (5, ''), (7, ''), (0, '')]),
+    '🍷 丸サ進行': ('IVM7→III7→VIm7→I7', 4.0,
+                  [(5, 'maj7'), (4, '7'), (9, 'm7'), (0, '7')]),
+    '🎼 カノン進行': ('I→V→VIm→IIIm→IV→I→IV→V', 2.0,
+                  [(0, ''), (7, ''), (9, 'm'), (4, 'm'),
+                   (5, ''), (0, ''), (5, ''), (7, '')]),
+}
+
+
+def build_progression(name, root_pc, is_minor):
+    """選択中のキーに合わせて、定番進行を (symbol, beats) のリストに展開する。"""
+    _desc, beats, degrees = FAMOUS_PROGRESSIONS[name]
+    # マイナー選択時は平行長調（短3度上）をトニックとして展開（VImが選択した短調主和音に一致）
+    tonic = (root_pc + 3) % 12 if is_minor else root_pc % 12
+    uf = use_flats_for(tonic, False)
+    items = []
+    for off, suf in degrees:
+        name_ = spell((tonic + off) % 12, uf)
+        items.append((f'{name_}{suf}', beats))
+    return items
+
+
+# ---------------------------------------------------------------------------
 # MIDI 生成（ギターらしいボイシング）
 # ---------------------------------------------------------------------------
 def build_midi(items, bpm=120, position='Mid'):
@@ -493,30 +535,52 @@ def build_midi(items, bpm=120, position='Mid'):
     events = []  # (abs_tick, order, type, note, velocity)
     skipped = []
 
-    cursor = 0  # 現在の絶対tick位置
+    cursor = 0          # 現在の絶対tick位置
+    last_notes = None   # 直前のコードの運指（ブラッシング用に保持）
     for symbol, beats in items:
         dur = max(1, int(round(beats * TPB)))  # この音符の長さ(tick)
         if not chord_is_known(symbol):
             skipped.append(symbol)
 
-        # 実際のギターの運指から弦ごとのMIDIノートを取得（低音弦→高音弦）
-        notes = sorted(get_chord_notes(symbol, position))
+        brush = is_brush(symbol)
+        if brush:
+            # ブラッシング: 直前のコードの運指を維持（無ければ全開放弦ミュート）
+            notes = sorted(last_notes) if last_notes else sorted(DEFAULT_MUTE_NOTES)
+        else:
+            # 実際のギターの運指から弦ごとのMIDIノートを取得（低音弦→高音弦）
+            notes = sorted(get_chord_notes(symbol, position))
+            if notes:
+                last_notes = notes
+
         if not notes:
             cursor += dur
             continue
 
         start = cursor
-        gap = min(12, max(1, dur // 8))  # 次の音符との間に僅かな隙間
-        cum = 0
-        for i, note in enumerate(notes):
-            if i > 0:
-                # ストラムの時間差（20〜30ms）を累積
-                cum += int(round(random.randint(20, 30) * ticks_per_ms))
-            on_tick = min(start + cum, start + dur - 2)  # 音符内に収める
-            off_tick = max(on_tick + 1, start + dur - gap)
-            vel = max(1, min(127, int(random.gauss(100, 6))))  # 100前後のゆらぎ
-            events.append((on_tick, 1, 'on', note, vel))
-            events.append((off_tick, 0, 'off', note, 0))
+        if brush:
+            # 「チャッ」: 発音時間を極端に短く(約40ms)、ベロシティ高め、ストラムも詰める
+            sound = max(1, int(round(40 * ticks_per_ms)))
+            cum = 0
+            for i, note in enumerate(notes):
+                if i > 0:
+                    cum += int(round(random.randint(8, 14) * ticks_per_ms))
+                on_tick = start + cum
+                off_tick = on_tick + sound
+                vel = max(1, min(127, int(random.gauss(112, 6))))  # アタック強め
+                events.append((on_tick, 1, 'on', note, vel))
+                events.append((off_tick, 0, 'off', note, 0))
+        else:
+            gap = min(12, max(1, dur // 8))  # 次の音符との間に僅かな隙間
+            cum = 0
+            for i, note in enumerate(notes):
+                if i > 0:
+                    # ストラムの時間差（20〜30ms）を累積
+                    cum += int(round(random.randint(20, 30) * ticks_per_ms))
+                on_tick = min(start + cum, start + dur - 2)  # 音符内に収める
+                off_tick = max(on_tick + 1, start + dur - gap)
+                vel = max(1, min(127, int(random.gauss(100, 6))))  # 100前後のゆらぎ
+                events.append((on_tick, 1, 'on', note, vel))
+                events.append((off_tick, 0, 'off', note, 0))
         cursor += dur
 
     # 絶対時刻でソートして delta time に変換（同時刻は note_off を先に）
@@ -538,16 +602,52 @@ def build_midi(items, bpm=120, position='Mid'):
 # ---------------------------------------------------------------------------
 # 音声プレビュー（ブラウザ再生用のWAVをその場で合成）
 # ---------------------------------------------------------------------------
-def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050):
+def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050, brush=False):
     """
     コードの構成音から「ジャカジャーン」と鳴るWAVバイト列を合成。
     - get_chord_notes で、選択ポジションのギターの実際の押さえ方（分数コード対応）を取得
     - 音符の長さ(beats)に応じて鳴る時間を調整
     - ストラム風に各弦の発音を少しずつ遅らせ、撥弦の減衰＋倍音を付与
+    - brush=True: 「チャッ」というパーカッシブな消音音（短い減衰＋ノイズ）
     """
     midis = get_chord_notes(symbol, position)
+    if not midis and brush:
+        midis = list(DEFAULT_MUTE_NOTES)  # 直前コードが無いブラッシングは開放弦ミュート
     if not midis:
         return None
+
+    if brush:
+        # 短いパーカッシブ音（チャッ）
+        dur = 0.22
+        n = int(sr * dur)
+        audio = np.zeros(n, dtype=np.float32)
+        strum = 0.010  # 詰めたストラム
+        for i, m in enumerate(midis):
+            freq = 440.0 * 2 ** ((m - 69) / 12.0)
+            d = int(i * strum * sr)
+            if d >= n:
+                break
+            tt = np.arange(n - d) / sr
+            env = np.exp(-45.0 * tt)  # 一瞬で減衰
+            tone = np.sin(2 * np.pi * freq * tt)
+            audio[d:] += (tone * env) / len(midis)
+        # ピックが弦を擦るアタックノイズを重ねて「チャッ」を強調
+        tt = np.arange(n) / sr
+        noise = (np.random.rand(n).astype(np.float32) * 2 - 1) * np.exp(-60.0 * tt)
+        audio += noise * 0.5
+        fade = min(int(0.01 * sr), n)
+        if fade > 0:
+            audio[-fade:] *= np.linspace(1.0, 0.0, fade)
+        peak = float(np.max(np.abs(audio))) or 1.0
+        pcm = np.clip(audio / peak * 0.9, -1.0, 1.0)
+        pcm = (pcm * 32767).astype('<i2')
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(pcm.tobytes())
+        return buf.getvalue()
 
     # 拍数→秒（試聴しやすいよう下限/上限でクランプ）
     dur = min(3.0, max(0.6, beats * 60.0 / bpm + 0.35))
@@ -617,6 +717,8 @@ if 'preview_symbol' not in st.session_state:
     st.session_state.preview_symbol = None
 if 'preview_beats' not in st.session_state:
     st.session_state.preview_beats = 4.0
+if 'preview_brush' not in st.session_state:
+    st.session_state.preview_brush = False
 
 # --- リズム（音符の長さ）の定義 ---
 NOTE_LENGTHS = {
@@ -714,11 +816,33 @@ with dcol:
     st.caption(f'現在の装飾: **{deco}** — {deco_help[deco]}')
 with rcol:
     st.subheader('🥁 音符の長さ（リズム）')
+    LENGTH_OPTIONS = list(NOTE_LENGTHS.keys()) + ['ブラッシング（x）']
     length_label = st.selectbox(
-        'note length', list(NOTE_LENGTHS.keys()), index=0, label_visibility='collapsed',
+        'note length', LENGTH_OPTIONS, index=0, label_visibility='collapsed',
     )
-    note_beats = NOTE_LENGTHS[length_label]
-    st.caption(f'クリックすると **{length_label}** の長さで追加されます。同じコードを連打すれば、その長さで刻めます。')
+    is_brush_mode = (length_label == 'ブラッシング（x）')
+    note_beats = 0.5 if is_brush_mode else NOTE_LENGTHS[length_label]
+    if is_brush_mode:
+        st.caption('コードを押すと「チャッ」という消音（×）を追加。直前のコードの運指を活かしたカッティングになります。')
+    else:
+        st.caption(f'クリックすると **{length_label}** の長さで追加されます。同じコードを連打すれば、その長さで刻めます。')
+
+# --- 定番コード進行を読み込む ---
+st.subheader('🚀 定番コード進行を読み込む')
+st.caption(f'現在のキー（**{key_label} {mode}**）に合わせて自動変換し、進行を一発で展開（上書き）します。読み込み後すぐにMIDI生成できます。')
+pcols = st.columns(len(FAMOUS_PROGRESSIONS))
+for (pname, (pdesc, pbeats, pdeg)), pcol in zip(FAMOUS_PROGRESSIONS.items(), pcols):
+    with pcol:
+        if st.button(pname, key=f'famous_{pname}', use_container_width=True, help=pdesc):
+            st.session_state.progression = build_progression(pname, root_pc, is_minor)
+            st.session_state.preview_symbol = None
+            st.rerun()
+        st.markdown(
+            f"<div style='text-align:center;font-size:0.7rem;color:#888;margin-top:-4px'>{pdesc}</div>",
+            unsafe_allow_html=True,
+        )
+
+st.write('')
 
 # --- コードボタン群 ---
 chord_sets = build_chord_sets(root_pc, is_minor, use_seventh)
@@ -731,6 +855,23 @@ SECTION_META = [
 ]
 
 
+def prev_real_symbol():
+    """進行リストの末尾から、ブラッシングでない直前のコードを探す。"""
+    for s, _b in reversed(st.session_state.progression):
+        if not is_brush(s):
+            return s
+    return None
+
+
+def add_brush():
+    """ブラッシング(×)を追加し、直前コードのプレビューを設定。"""
+    prev = prev_real_symbol()
+    st.session_state.progression.append(('x', 0.5))
+    st.session_state.preview_symbol = prev if prev else 'x'
+    st.session_state.preview_beats = 0.5
+    st.session_state.preview_brush = True
+
+
 def render_section(key, title, desc):
     chords = chord_sets[key]
     st.markdown(f'#### {title}')
@@ -741,10 +882,15 @@ def render_section(key, title, desc):
         symbol = f'{root_name}{final_suffix}'
         with cols[i]:
             if st.button(symbol, key=f'{key}_{i}', help=f'度数: {label}'):
-                # 選択中の音符の長さ(beats)も一緒に保存
-                st.session_state.progression.append((symbol, note_beats))
-                st.session_state.preview_symbol = symbol  # クリックで音声プレビュー
-                st.session_state.preview_beats = note_beats
+                if is_brush_mode:
+                    # ブラッシングモード: 消音(×)として登録（直前コードの運指を維持）
+                    add_brush()
+                else:
+                    # 選択中の音符の長さ(beats)も一緒に保存
+                    st.session_state.progression.append((symbol, note_beats))
+                    st.session_state.preview_symbol = symbol  # クリックで音声プレビュー
+                    st.session_state.preview_beats = note_beats
+                    st.session_state.preview_brush = False
         st.markdown(
             f"<div style='text-align:center;font-size:0.72rem;color:#888;margin-top:-6px'>{label}</div>",
             unsafe_allow_html=True,
@@ -759,11 +905,16 @@ for key, title, desc in SECTION_META:
 if st.session_state.preview_symbol:
     sym = st.session_state.preview_symbol
     pbeats = st.session_state.get('preview_beats', 4.0)
-    gt = grip_text(sym, position)
-    pos_note = f'　運指[6→1弦]: {gt}' if gt else '　（テンション系フォーム）'
-    st.caption(f'🔊 プレビュー中: **{sym}** ［{beats_label(pbeats)}］ ／ {POSITION_LABELS[position]}{pos_note}')
+    pbrush = st.session_state.get('preview_brush', False)
+    if pbrush:
+        base = '直前のコードを消音' if not is_brush(sym) else '開放弦ミュート'
+        st.caption(f'🔊 プレビュー中: 🤚 **ブラッシング（×）** ／ {base}（チャッ）')
+    else:
+        gt = grip_text(sym, position)
+        pos_note = f'　運指[6→1弦]: {gt}' if gt else '　（テンション系フォーム）'
+        st.caption(f'🔊 プレビュー中: **{sym}** ［{beats_label(pbeats)}］ ／ {POSITION_LABELS[position]}{pos_note}')
     st.markdown("<div id='chord-preview-audio'></div>", unsafe_allow_html=True)
-    wav = synth_chord_wav(sym, position, beats=pbeats, bpm=bpm)
+    wav = synth_chord_wav(sym, position, beats=pbeats, bpm=bpm, brush=pbrush)
     if wav:
         st.audio(wav, format='audio/wav', autoplay=True)
 
@@ -775,19 +926,25 @@ st.subheader('📝 コード進行')
 prog = norm_items(st.session_state.progression)
 st.session_state.progression = prog  # 正規化を反映
 if prog:
-    chips = ''.join(
-        f"<span class='prog-chip'>{s}"
-        f"<span style='font-size:0.72rem;color:#9aa;margin-left:6px'>{beats_label(b)}</span>"
-        f"</span>"
-        for s, b in prog
-    )
-    st.markdown(chips, unsafe_allow_html=True)
+    parts = []
+    for s, b in prog:
+        if is_brush(s):
+            parts.append(
+                f"<span class='prog-chip' style='background:#3a2b2b;border-color:#6b4a4a'>🤚 ×"
+                f"<span style='font-size:0.72rem;color:#caa;margin-left:6px'>{beats_label(b)}</span></span>"
+            )
+        else:
+            parts.append(
+                f"<span class='prog-chip'>{s}"
+                f"<span style='font-size:0.72rem;color:#9aa;margin-left:6px'>{beats_label(b)}</span></span>"
+            )
+    st.markdown(''.join(parts), unsafe_allow_html=True)
     total_beats = sum(b for _, b in prog)
     st.caption(f'合計 {len(prog)} コード ／ {total_beats:g} 拍（約 {total_beats / 4:g} 小節）')
 else:
     st.info('上のボタンを押すか、下のテキスト欄に入力してコード進行を作りましょう。')
 
-c1, c2, c3 = st.columns([1, 1, 4])
+c1, c2, c3, c4 = st.columns([1, 1, 1.4, 3])
 with c1:
     if st.button('↩ 一つ戻す', disabled=not prog):
         if prog:
@@ -798,6 +955,10 @@ with c2:
     if st.button('🗑 クリア', disabled=not prog):
         st.session_state.progression = []
         st.session_state.preview_symbol = None
+        st.rerun()
+with c3:
+    if st.button('🤚 ブラッシング(×)', help='直前のコードを消音した「チャッ」を1つ追加'):
+        add_brush()
         st.rerun()
 
 # --- 手動テキスト入力 ---
