@@ -512,14 +512,60 @@ def build_progression(name, root_pc, is_minor):
 
 
 # ---------------------------------------------------------------------------
+# ストラム（ズレ幅・ストローク方向）のリアル化
+# ---------------------------------------------------------------------------
+def strum_ms_range(beats):
+    """音符が短いほどストラムのズレ幅(ms)をシャープに。"""
+    if beats >= 2.0:      # 全音符・2分音符: ゆったりジャラン
+        return (25, 30)
+    if beats >= 1.0:      # 4分・付点4分: 中庸
+        return (15, 20)
+    return (8, 12)        # 8分・16分・付点8分: カッティング用の素早いストラム
+
+
+def order_notes(notes, direction):
+    """ダウン=低音弦→高音弦、アップ=高音弦→低音弦 の発音順に並べる。"""
+    asc = sorted(notes)
+    return asc if direction == 'down' else list(reversed(asc))
+
+
+def stroke_directions(items):
+    """
+    各コードのストローク方向(down/up)を決定。
+    - 基本はダウン
+    - 細かい音符(8分以下)が連続、または同じコードを連続した場合はオルタネイト(交互)
+    """
+    dirs = []
+    prev_sym = None
+    prev_fine = False
+    prev_brush = False
+    last_dir = 'down'
+    for sym, beats in items:
+        fine = beats <= 0.5
+        brush = is_brush(sym)
+        same = (prev_sym is not None and sym == prev_sym)
+        # 細かい音符の連続 / 同じコードの連続 / ブラッシング絡みはオルタネイト
+        if same or (fine and prev_fine) or brush or prev_brush:
+            direction = 'up' if last_dir == 'down' else 'down'
+        else:
+            direction = 'down'
+        dirs.append(direction)
+        last_dir = direction
+        prev_sym = sym
+        prev_fine = fine
+        prev_brush = brush
+    return dirs
+
+
+# ---------------------------------------------------------------------------
 # MIDI 生成（ギターらしいボイシング）
 # ---------------------------------------------------------------------------
 def build_midi(items, bpm=120, position='Mid'):
     """
     コード進行をMIDI化。items は (symbol, beats) のリスト。
-    - 長さ: コードごとの拍数（4=全音符, 2=2分, 1=4分, 0.5=8分）だけ鳴らして次へ
+    - 長さ: コードごとの拍数だけ鳴らして次へ（デルタタイムを正確に計算）
     - ボイシング: 選択ポジションのギターの実際の押さえ方（分数コード対応）
-    - ストラム: 低音弦→高音弦へ発音タイミングを20〜30msずらす
+    - ストラム: 音符が短いほどズレ幅をシャープに。ダウン／アップを自動で交互に
     - ゆらぎ: ベロシティを100前後でランダムに
     """
     TPB = 480
@@ -534,10 +580,11 @@ def build_midi(items, bpm=120, position='Mid'):
 
     events = []  # (abs_tick, order, type, note, velocity)
     skipped = []
+    directions = stroke_directions(items)  # 各コードのダウン/アップ
 
     cursor = 0          # 現在の絶対tick位置
     last_notes = None   # 直前のコードの運指（ブラッシング用に保持）
-    for symbol, beats in items:
+    for (symbol, beats), direction in zip(items, directions):
         dur = max(1, int(round(beats * TPB)))  # この音符の長さ(tick)
         if not chord_is_known(symbol):
             skipped.append(symbol)
@@ -547,7 +594,7 @@ def build_midi(items, bpm=120, position='Mid'):
             # ブラッシング: 直前のコードの運指を維持（無ければ全開放弦ミュート）
             notes = sorted(last_notes) if last_notes else sorted(DEFAULT_MUTE_NOTES)
         else:
-            # 実際のギターの運指から弦ごとのMIDIノートを取得（低音弦→高音弦）
+            # 実際のギターの運指から弦ごとのMIDIノートを取得
             notes = sorted(get_chord_notes(symbol, position))
             if notes:
                 last_notes = notes
@@ -556,14 +603,18 @@ def build_midi(items, bpm=120, position='Mid'):
             cursor += dur
             continue
 
+        # ストローク方向に応じた発音順（down=低→高 / up=高→低）と、音符長に応じたズレ幅
+        order = order_notes(notes, direction)
+        lo, hi = strum_ms_range(beats)
         start = cursor
+
         if brush:
-            # 「チャッ」: 発音時間を極端に短く(約40ms)、ベロシティ高め、ストラムも詰める
+            # 「チャッ」: 発音時間を極端に短く(約40ms)、ベロシティ高め
             sound = max(1, int(round(40 * ticks_per_ms)))
             cum = 0
-            for i, note in enumerate(notes):
+            for i, note in enumerate(order):
                 if i > 0:
-                    cum += int(round(random.randint(8, 14) * ticks_per_ms))
+                    cum += int(round(random.randint(lo, hi) * ticks_per_ms))
                 on_tick = start + cum
                 off_tick = on_tick + sound
                 vel = max(1, min(127, int(random.gauss(112, 6))))  # アタック強め
@@ -572,10 +623,10 @@ def build_midi(items, bpm=120, position='Mid'):
         else:
             gap = min(12, max(1, dur // 8))  # 次の音符との間に僅かな隙間
             cum = 0
-            for i, note in enumerate(notes):
+            for i, note in enumerate(order):
                 if i > 0:
-                    # ストラムの時間差（20〜30ms）を累積
-                    cum += int(round(random.randint(20, 30) * ticks_per_ms))
+                    # 音符長に応じたストラムのズレ幅を累積
+                    cum += int(round(random.randint(lo, hi) * ticks_per_ms))
                 on_tick = min(start + cum, start + dur - 2)  # 音符内に収める
                 off_tick = max(on_tick + 1, start + dur - gap)
                 vel = max(1, min(127, int(random.gauss(100, 6))))  # 100前後のゆらぎ
@@ -602,12 +653,13 @@ def build_midi(items, bpm=120, position='Mid'):
 # ---------------------------------------------------------------------------
 # 音声プレビュー（ブラウザ再生用のWAVをその場で合成）
 # ---------------------------------------------------------------------------
-def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050, brush=False):
+def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050,
+                    brush=False, direction='down'):
     """
     コードの構成音から「ジャカジャーン」と鳴るWAVバイト列を合成。
     - get_chord_notes で、選択ポジションのギターの実際の押さえ方（分数コード対応）を取得
-    - 音符の長さ(beats)に応じて鳴る時間を調整
-    - ストラム風に各弦の発音を少しずつ遅らせ、撥弦の減衰＋倍音を付与
+    - 音符の長さ(beats)に応じて鳴る時間とストラムのズレ幅を調整
+    - ストローク方向(down=低→高 / up=高→低)で発音順を反転
     - brush=True: 「チャッ」というパーカッシブな消音音（短い減衰＋ノイズ）
     """
     midis = get_chord_notes(symbol, position)
@@ -616,12 +668,16 @@ def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050, brush=
     if not midis:
         return None
 
+    # 発音順（方向）と、音符長に応じたズレ幅（ms→秒の中央値）
+    midis = order_notes(midis, direction)
+    lo, hi = strum_ms_range(beats)
+    strum = (lo + hi) / 2.0 / 1000.0
+
     if brush:
         # 短いパーカッシブ音（チャッ）
         dur = 0.22
         n = int(sr * dur)
         audio = np.zeros(n, dtype=np.float32)
-        strum = 0.010  # 詰めたストラム
         for i, m in enumerate(midis):
             freq = 440.0 * 2 ** ((m - 69) / 12.0)
             d = int(i * strum * sr)
@@ -654,7 +710,6 @@ def synth_chord_wav(symbol, position='Mid', beats=4.0, bpm=120, sr=22050, brush=
 
     n = int(sr * dur)
     audio = np.zeros(n, dtype=np.float32)
-    strum = 0.030  # 低音→高音へ約30msずつ遅らせる
 
     for i, m in enumerate(midis):
         freq = 440.0 * 2 ** ((m - 69) / 12.0)
@@ -719,15 +774,23 @@ if 'preview_beats' not in st.session_state:
     st.session_state.preview_beats = 4.0
 if 'preview_brush' not in st.session_state:
     st.session_state.preview_brush = False
+if 'preview_dir' not in st.session_state:
+    st.session_state.preview_dir = 'down'
 
 # --- リズム（音符の長さ）の定義 ---
 NOTE_LENGTHS = {
     '1小節（全音符）': 4.0,
     '2拍（2分音符）': 2.0,
+    '付点4分音符（1.5拍）': 1.5,
     '1拍（4分音符）': 1.0,
+    '付点8分音符（0.75拍）': 0.75,
     '0.5拍（8分音符）': 0.5,
+    '0.25拍（16分音符）': 0.25,
 }
-BEAT_LABEL = {4.0: '1小節', 2.0: '2拍', 1.0: '1拍', 0.5: '½拍'}
+BEAT_LABEL = {
+    4.0: '1小節', 2.0: '2拍', 1.5: '付点4分', 1.0: '1拍',
+    0.75: '付点8分', 0.5: '½拍', 0.25: '16分',
+}
 
 
 def beats_label(b):
@@ -863,6 +926,25 @@ def prev_real_symbol():
     return None
 
 
+def click_direction(sym, fine):
+    """連続クリック時にダウン↔アップを交互に切り替えてプレビューに反映。"""
+    prev_sym = st.session_state.get('prev_click_sym')
+    prev_fine = st.session_state.get('prev_click_fine', False)
+    prev_brush = st.session_state.get('prev_click_brush', False)
+    last_dir = st.session_state.get('preview_dir', 'down')
+    brush = is_brush(sym)
+    same = (prev_sym is not None and sym == prev_sym)
+    if same or (fine and prev_fine) or brush or prev_brush:
+        d = 'up' if last_dir == 'down' else 'down'
+    else:
+        d = 'down'
+    st.session_state.preview_dir = d
+    st.session_state.prev_click_sym = sym
+    st.session_state.prev_click_fine = fine
+    st.session_state.prev_click_brush = brush
+    return d
+
+
 def add_brush():
     """ブラッシング(×)を追加し、直前コードのプレビューを設定。"""
     prev = prev_real_symbol()
@@ -870,6 +952,7 @@ def add_brush():
     st.session_state.preview_symbol = prev if prev else 'x'
     st.session_state.preview_beats = 0.5
     st.session_state.preview_brush = True
+    click_direction('x', True)
 
 
 def render_section(key, title, desc):
@@ -891,6 +974,7 @@ def render_section(key, title, desc):
                     st.session_state.preview_symbol = symbol  # クリックで音声プレビュー
                     st.session_state.preview_beats = note_beats
                     st.session_state.preview_brush = False
+                    click_direction(symbol, note_beats <= 0.5)
         st.markdown(
             f"<div style='text-align:center;font-size:0.72rem;color:#888;margin-top:-6px'>{label}</div>",
             unsafe_allow_html=True,
@@ -906,15 +990,17 @@ if st.session_state.preview_symbol:
     sym = st.session_state.preview_symbol
     pbeats = st.session_state.get('preview_beats', 4.0)
     pbrush = st.session_state.get('preview_brush', False)
+    pdir = st.session_state.get('preview_dir', 'down')
+    arrow = '↓ ダウン' if pdir == 'down' else '↑ アップ'
     if pbrush:
         base = '直前のコードを消音' if not is_brush(sym) else '開放弦ミュート'
-        st.caption(f'🔊 プレビュー中: 🤚 **ブラッシング（×）** ／ {base}（チャッ）')
+        st.caption(f'🔊 プレビュー中: 🤚 **ブラッシング（×）** ／ {base}（チャッ） ／ {arrow}')
     else:
         gt = grip_text(sym, position)
         pos_note = f'　運指[6→1弦]: {gt}' if gt else '　（テンション系フォーム）'
-        st.caption(f'🔊 プレビュー中: **{sym}** ［{beats_label(pbeats)}］ ／ {POSITION_LABELS[position]}{pos_note}')
+        st.caption(f'🔊 プレビュー中: **{sym}** ［{beats_label(pbeats)}・{arrow}］ ／ {POSITION_LABELS[position]}{pos_note}')
     st.markdown("<div id='chord-preview-audio'></div>", unsafe_allow_html=True)
-    wav = synth_chord_wav(sym, position, beats=pbeats, bpm=bpm, brush=pbrush)
+    wav = synth_chord_wav(sym, position, beats=pbeats, bpm=bpm, brush=pbrush, direction=pdir)
     if wav:
         st.audio(wav, format='audio/wav', autoplay=True)
 
